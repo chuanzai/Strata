@@ -290,6 +290,10 @@ PeerExperts::~PeerExperts() {
     cudaFree(d_sec1_); cudaFree(d_tab1_); cudaFree(d_e8p1_); cudaFree(d_ids1_); cudaFree(d_lat1_);
     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
     cudaFree(xs1_.aq); cudaFree(xs1_.as);
+    if (d_wts1_) cudaFree(d_wts1_);
+    if (zacc1_) cudaFree(zacc1_);
+    if (ev_pp_in_) cudaEventDestroy(ev_pp_in_);
+    if (ev_pp_done_) cudaEventDestroy(ev_pp_done_);
     cudaEventDestroy(ev_out_);
     cudaStreamDestroy(s1_);
     cudaSetDevice(dev0_);
@@ -355,7 +359,9 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
         PCK(cudaHostAlloc((void**)&h_ret_, sz_y_, cudaHostAllocPortable));
     }
     // direct-mode mailbox (pinned, mapped, visible to both cards) and the per-card call counters
-    direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
+    // pool classification synchronizes the host on GPU0 only; NCX_PEER_POOL_DIRECT=1 still lets GPU1 run its token graph
+    // via the mailbox (k_pm_combine reads xs0.y for non-peer pairs, identical fmaf order to k_combine_peer).
+    direct_ = !pool || (std::getenv("NCX_PEER_POOL_DIRECT") && std::atoi(std::getenv("NCX_PEER_POOL_DIRECT")) != 0);
     if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
     if (tmax < kDirectMaxT) direct_ = false;
     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
@@ -603,6 +609,46 @@ void PeerExperts::finish(int slot, int T, const int32_t* d_ids0, const float* d_
     k_combine_peer<<<T, 256, 0, st0>>>(xs0.y, d_yp0_, d_ids0, d_wts0, d_own1_ + (size_t)slot * n_exp_, 10, d_z_out);
     PCK_FATAL(cudaEventRecord(ev_merge_, st0));
     merge_recorded_ = true;
+}
+
+void PeerExperts::prefill_dispatch(int slot, const std::vector<std::pair<int, int>>& spans, const int32_t* d_ids0, const float* d_wts0,
+                                   const __nv_bfloat16* d_lat0, double* d_z_out0, float clamp, cudaStream_t st0) {
+    if (!inited_ || !p2p_ || tmax_ <= 0) return;
+    if (!d_wts1_ || !zacc1_ || !ev_pp_in_ || !ev_pp_done_) {
+        // Events must be created on the device of the stream that records them: ev_pp_done_ on dev1 (s1_), ev_pp_in_ on dev0 (st0).
+        PCK_FATAL(cudaSetDevice(dev1_));
+        if (!d_wts1_) PCK_FATAL(cudaMalloc(&d_wts1_, (size_t)tmax_ * 10 * sizeof(float)));
+        if (!zacc1_) PCK_FATAL(cudaMalloc(&zacc1_, (size_t)tmax_ * 768 * sizeof(double)));
+        if (!ev_pp_done_) PCK_FATAL(cudaEventCreateWithFlags(&ev_pp_done_, cudaEventDisableTiming));
+        PCK_FATAL(cudaSetDevice(dev0_));
+        if (!ev_pp_in_) PCK_FATAL(cudaEventCreateWithFlags(&ev_pp_in_, cudaEventDisableTiming));
+    }
+    // GPU0 B1 inputs ready when st0 reaches here (and st0 already consumed previous layer's d_z_out0 in its B3).
+    PCK_FATAL(cudaEventRecord(ev_pp_in_, st0));
+    PCK_FATAL(cudaSetDevice(dev1_));
+    PCK_FATAL(cudaStreamWaitEvent(s1_, ev_pp_in_, 0));
+    const ExpDesc* tab_l = d_tab1_ + (size_t)slot * n_exp_;
+    const int cap = tmax_ > 8 ? (tmax_ & ~7) : tmax_;  // sub-tile size <= allocated scratch capacity
+    for (const auto& sp : spans) {
+        const int off = sp.first, len = sp.second;
+        for (int t0 = 0; t0 < len; t0 += cap) {
+            const int sub = std::min(cap, len - t0);
+            const size_t row = (size_t)(off + t0);
+            PCK_FATAL(cudaMemcpyPeerAsync(d_ids1_, dev1_, d_ids0 + row * 10, dev0_, (size_t)sub * 10 * sizeof(int32_t), s1_));
+            PCK_FATAL(cudaMemcpyPeerAsync(d_lat1_, dev1_, d_lat0 + row * 768, dev0_, (size_t)sub * 768 * sizeof(__nv_bfloat16), s1_));
+            PCK_FATAL(cudaMemcpyPeerAsync(d_wts1_, dev1_, d_wts0 + row * 10, dev0_, (size_t)sub * 10 * sizeof(float), s1_));
+            launch_expert_prep(d_lat1_, sub, xs1_, s1_);
+            { auto pr_ = g_probe; g_probe = nullptr;
+              set_expert_rows(sub);
+              launch_expert_pairs(tab_l, d_ids1_, nullptr, sub * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+              g_probe = pr_; }
+            // d_tab1_ has base != nullptr only for experts resident on this card; FP64 sum writes all sub*768 entries.
+            launch_expert_combine_accum_f64(tab_l, d_ids1_, xs1_.y, d_wts1_, sub, 10, zacc1_, true, s1_);
+            PCK_FATAL(cudaMemcpyPeerAsync(d_z_out0 + row * 768, dev0_, zacc1_, dev1_, (size_t)sub * 768 * sizeof(double), s1_));
+        }
+    }
+    PCK_FATAL(cudaEventRecord(ev_pp_done_, s1_));
+    PCK_FATAL(cudaSetDevice(dev0_));
 }
 
 }  // namespace ncx

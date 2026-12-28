@@ -76,6 +76,13 @@ public:
     void begin_token(int T, float clamp);
     static constexpr int kDirectMaxT = 8;
 
+    // Layer-major super-batch prefill (T > tmax_ safe via sub-tiling): on s1_ compute this card's static experts for all
+    // (off, len) spans in FP64 and write per-token partial sums into d_z_out0 (dev0). Caller must record its B1 inputs on st0
+    // before calling; st0 later waits prefill_done_event() and adds d_z_out0 into its accumulator before reading it again.
+    void prefill_dispatch(int slot, const std::vector<std::pair<int, int>>& spans, const int32_t* d_ids0, const float* d_wts0,
+                          const __nv_bfloat16* d_lat0, double* d_z_out0, float clamp, cudaStream_t st0);
+    cudaEvent_t prefill_done_event() const { return ev_pp_done_; }
+
 private:
     bool upload(const Pack& pack, const PeerPlan& plan, int first_rank, std::string& err);
     bool direct_ = true, timing_ = false;
@@ -105,6 +112,9 @@ private:
     uint8_t* h_disp_ = nullptr;  // [T*10 ids | T*768 bf16]
     float* h_ret_ = nullptr;     // [T*10, 768]
     cudaEvent_t ev_in_ = nullptr, ev_out_ = nullptr, ev_yp_ = nullptr, ev_merge_ = nullptr;
+    float* d_wts1_ = nullptr;      // [tmax_, 10] weights landing buffer on dev1 for prefill
+    double* zacc1_ = nullptr;      // [tmax_, 768] FP64 partial sums on dev1
+    cudaEvent_t ev_pp_in_ = nullptr, ev_pp_done_ = nullptr;
     bool merge_recorded_ = false;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
